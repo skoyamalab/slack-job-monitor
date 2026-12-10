@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+
+if [ -z "$SLACK_BOT_TOKEN" ] || [ -z "$SLACK_MEMBER_ID" ]; then
+  echo "Error: SLACK_BOT_TOKEN and SLACK_MEMBER_ID must be set." >&2
+  echo "Add the following lines to your ~/.bashrc (or ~/.zshrc) and reload it:" >&2
+  echo '  export SLACK_BOT_TOKEN="xoxb-..."' >&2
+  echo '  export SLACK_MEMBER_ID="U..."' >&2
+  exit 1
+fi
+
+# Mode 1: Watch an existing PID (-p <PID>)
+if [ "$1" = "-p" ]; then
+  PID="$2"
+  if [ -z "$PID" ] || ! kill -0 "$PID" 2>/dev/null; then
+    echo "Error: Valid running PID required. Usage: slack-job-monitor -p <PID>" >&2
+    exit 1
+  fi
+
+  CMD_NAME=$(ps -p "$PID" -o args= 2>/dev/null | head -c 80)
+  INITIAL_ELAPSED=$(ps -p "$PID" -o etimes= 2>/dev/null | tr -d ' ')
+  INITIAL_ELAPSED="${INITIAL_ELAPSED:-0}"
+  HOST=$(hostname)
+
+  nohup bash -c '
+    WATCH_START=$SECONDS
+    tail --pid="'"$PID"'" -f /dev/null
+    TOTAL_SEC=$(('"$INITIAL_ELAPSED"' + SECONDS - WATCH_START))
+
+    H=$((TOTAL_SEC / 3600))
+    M=$(((TOTAL_SEC % 3600) / 60))
+    S=$((TOTAL_SEC % 60))
+    DURATION=$(printf "%02dh %02dm %02ds" "$H" "$M" "$S")
+
+    MSG="✅ *[Job Finished]*
+• *Host:* \`'"$HOST"'\`
+• *PID:* \`'"$PID"'\`
+• *Command:* \`'"$CMD_NAME"'\`
+• *Total Duration:* ${DURATION}"
+
+    PAYLOAD=$(printf "%s" "$MSG" | python3 -c "import json,sys; print(json.dumps(sys.stdin.read()))")
+    curl -s -X POST "https://slack.com/api/chat.postMessage" \
+      -H "Authorization: Bearer '"$SLACK_BOT_TOKEN"'" \
+      -H "Content-type: application/json" \
+      --data "{\"channel\": \"'"$SLACK_MEMBER_ID"'\", \"text\": ${PAYLOAD}}" >/dev/null
+  ' >/dev/null 2>&1 &
+
+  echo "Watching PID $PID in background. Slack DM will be sent upon completion."
+  exit 0
+fi
+
+# Mode 2: Run a new command in background with nohup
+if [ $# -eq 0 ]; then
+  echo "Usage:"
+  echo "  slack-job-monitor <command> [args...]   # Run command via nohup and notify on finish"
+  echo "  slack-job-monitor -p <PID>              # Watch an already-running PID and notify on finish"
+  exit 1
+fi
+
+LOG_FILE="nohup_$(date +%Y%m%d_%H%M%S).out"
+CMD_STR="$*"
+HOST=$(hostname)
+WORK_DIR=$(pwd)
+
+nohup bash -c '
+  JOB_PID=$$
+  START_TIME=$SECONDS
+  "$@" > "'"$LOG_FILE"'" 2>&1
+  EXIT_CODE=$?
+  TOTAL_SEC=$((SECONDS - START_TIME))
+
+  H=$((TOTAL_SEC / 3600))
+  M=$(((TOTAL_SEC % 3600) / 60))
+  S=$((TOTAL_SEC % 60))
+  DURATION=$(printf "%02dh %02dm %02ds" "$H" "$M" "$S")
+
+  if [ $EXIT_CODE -eq 0 ]; then
+    HEADER="✅ *[Job Succeeded]*"
+  else
+    HEADER="❌ *[Job Failed (Exit Code: ${EXIT_CODE})]*"
+  fi
+
+  MSG="${HEADER}
+• *Host:* \`'"$HOST"'\`
+• *PID:* \`${JOB_PID}\`
+• *Dir:* \`'"$WORK_DIR"'\`
+• *Command:* \`'"$CMD_STR"'\`
+• *Total Duration:* ${DURATION}
+• *Log:* \`'"$LOG_FILE"'\`"
+
+  PAYLOAD=$(printf "%s" "$MSG" | python3 -c "import json,sys; print(json.dumps(sys.stdin.read()))")
+
+  curl -s -X POST "https://slack.com/api/chat.postMessage" \
+    -H "Authorization: Bearer '"$SLACK_BOT_TOKEN"'" \
+    -H "Content-type: application/json" \
+    --data "{\"channel\": \"'"$SLACK_MEMBER_ID"'\", \"text\": ${PAYLOAD}}" >/dev/null
+' _ "$@" >/dev/null 2>&1 &
+
+JOB_PID=$!
+echo "Started background job (PID: $JOB_PID)"
+echo "Log file: $LOG_FILE"
